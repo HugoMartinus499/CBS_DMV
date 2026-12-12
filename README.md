@@ -24,11 +24,11 @@ Sofiia and Patrizia
 Hugo and Giulia
 - [x] Load and look at the files
 - [x] Missing values, and why
-- [ ] Duplicates
-- [ ] Files connect (no orphan IDs)
-- [ ] Dates as real dates
+- [x] Duplicates
+- [x] Files connect (no orphan IDs)
+- [x] Dates as real dates
 - [x] One review per order
-- [ ] Flag impossible dates
+- [x] Flag impossible dates
 - [ ] Time window
 - [ ] Seller-order table, order numbers, joins, row check
 - [ ] Late handover

@@ -22,7 +22,19 @@ Sofiia and Patrizia
 - [ ] Start on report
 
 Hugo and Giulia
-- [x] Load files
-- [x] Explore data in R
-- [ ] Data analysis
-- [ ] Visuals
+- [x] Load and look at the files
+- [x] Missing values, and why
+- [ ] Duplicates
+- [ ] Files connect (no orphan IDs)
+- [ ] Dates as real dates
+- [x] One review per order
+- [ ] Flag impossible dates
+- [ ] Time window
+- [ ] Seller-order table, order numbers, joins, row check
+- [ ] Late handover
+- [ ] Late delivery, delivery time
+- [ ] Single-seller order, low review for the seller
+- [ ] Experience group, local order
+- [ ] Seller-level variables
+- [ ] Supply vs. demand by state
+- [ ] Export for Tableau, cross-check

@@ -86,24 +86,31 @@ Since the dates in the orders data are characters and we need them as dates, we 
 orders <- orders %>%
   mutate(
     order_purchase_timestamp = 
-      as.POSIXct(order_purchase_timestamp,
+      as.POSIXct(order_purchase_timestamp, tz = "UTC",
       format = "%Y-%m-%d %H:%M:%S"),
 
     order_approved_at =
-      as.POSIXct(order_approved_at,
+      as.POSIXct(order_approved_at, tz = "UTC",
                  format = "%Y-%m-%d %H:%M:%S"),
     
     order_delivered_carrier_date =
-      as.POSIXct(order_delivered_carrier_date,
+      as.POSIXct(order_delivered_carrier_date, tz = "UTC",
                  format = "%Y-%m-%d %H:%M:%S"),
     
     order_delivered_customer_date =
-      as.POSIXct(order_delivered_customer_date,
+      as.POSIXct(order_delivered_customer_date, tz = "UTC",
                  format = "%Y-%m-%d %H:%M:%S"),
 
     order_estimated_delivery_date =
-      as.POSIXct(order_estimated_delivery_date,
+      as.POSIXct(order_estimated_delivery_date, tz = "UTC",
                  format = "%Y-%m-%d %H:%M:%S")    
+  )
+
+order_items <- order_items %>%
+  mutate(
+    shipping_limit_date = 
+      as.POSIXct(shipping_limit_date, tz = "UTC",
+      format = "%Y-%m-%d %H:%M:%S")
   )
 ```
 
@@ -233,6 +240,7 @@ orders |>
     percentage = n / sum(n)
   )
 ```
+
 ```{r}
 orders |> 
   count(order_status) |> 

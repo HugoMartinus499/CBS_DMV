@@ -29,12 +29,12 @@ Hugo and Giulia
 - [x] Dates as real dates
 - [x] One review per order
 - [x] Flag impossible dates
-- [ ] Time window
-- [ ] Seller-order table, order numbers, joins, row check
-- [ ] Late handover
-- [ ] Late delivery, delivery time
-- [ ] Single-seller order, low review for the seller
-- [ ] Experience group, local order
-- [ ] Seller-level variables
-- [ ] Supply vs. demand by state
+- [x] Time window
+- [x] Seller-order table, order numbers, joins, row check
+- [x] Late handover
+- [x] Late delivery, delivery time
+- [x] Single-seller order, low review for the seller
+- [x] Experience group, local order
+- [x] Seller-level variables
+- [x] Supply vs. demand by state
 - [ ] Export for Tableau, cross-check

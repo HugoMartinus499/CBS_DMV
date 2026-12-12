@@ -120,7 +120,8 @@ head(orders)
 
 check if sellers are unique
 ```{r}
-n_distinct(sellers$seller_id)
+n_distinct(sellers$seller_id) == nrow(sellers)
+n_distinct(products$product_id) == nrow(products)
 ```
 make seller label
 ```{r}
@@ -132,6 +133,27 @@ sellers <- sellers %>%
 inspect seller df
 ```{r}
 view(sellers)
+```
+
+Anti_join checks
+```{r}
+anti_join_results <- tibble(
+  relationship = c(
+    "Items -> Orders",
+    "Orders -> Customers",
+    "Items -> Sellers",
+    "Reviews -> Orders"
+  ),
+
+  unmatched_rows = c(
+    nrow(anti_join(order_items, orders, by = "order_id")),
+    nrow(anti_join(orders, customers, by = "customer_id")),
+    nrow(anti_join(order_items, sellers, by = "seller_id")),
+    nrow(anti_join(order_reviews, orders, by = "order_id"))
+  )
+)
+
+anti_join_results
 ```
 
 
@@ -318,6 +340,136 @@ orders |>
   )
 ```
 So a bit weird with these 61 orders that were delivered before they were approved.
+
+Check whether the timestamps violate this sequence.
+1. Order purchased.
+2. Order approved.
+3. Order handed over to the carrier.
+4. Order delivered to the customer.
+```{r}
+orders <- orders %>%
+  mutate(
+    # Delivery before approval
+    delivery_before_approval =
+      !is.na(order_delivered_customer_date) &
+      !is.na(order_approved_at) &
+      order_delivered_customer_date < order_approved_at,
+
+    # Carrier handover before purchase
+    carrier_before_purchase =
+      !is.na(order_delivered_carrier_date) &
+      !is.na(order_purchase_timestamp) &
+      order_delivered_carrier_date < order_purchase_timestamp,
+
+    # Approval before purchase
+    approval_before_purchase =
+      !is.na(order_approved_at) &
+      !is.na(order_purchase_timestamp) &
+      order_approved_at < order_purchase_timestamp,
+
+    # Delivery before carrier handover
+    delivery_before_carrier =
+      !is.na(order_delivered_customer_date) &
+      !is.na(order_delivered_carrier_date) &
+      order_delivered_customer_date < order_delivered_carrier_date
+  )
+```
+
+Now calculate how many orders have each issue.
+```{r}
+orders %>%
+  summarise(
+    delivery_before_approval =
+      sum(delivery_before_approval),
+
+    carrier_before_purchase =
+      sum(carrier_before_purchase),
+
+    approval_before_purchase =
+      sum(approval_before_purchase),
+
+    delivery_before_carrier =
+      sum(delivery_before_carrier)
+  )
+```
+
+Look at the actual records:
+```{r}
+orders %>%
+  filter(delivery_before_approval) %>%
+  select(
+    order_id,
+    order_status,
+    order_purchase_timestamp,
+    order_approved_at,
+    order_delivered_carrier_date,
+    order_delivered_customer_date
+  ) %>%
+  View(orders)
+```
+
+Do the same for carrier-before-purchase:
+```{r}
+orders %>%
+  filter(carrier_before_purchase) %>%
+  select(
+    order_id,
+    order_status,
+    order_purchase_timestamp,
+    order_delivered_carrier_date,
+    order_delivered_customer_date
+  ) %>%
+  View(orders)
+```
+
+Create an overall date-problem flag
+```{r}
+orders <- orders %>%
+  mutate(
+    date_sequence_problem =
+      delivery_before_approval |
+      carrier_before_purchase |
+      approval_before_purchase |
+      delivery_before_carrier
+  )
+
+#Count total
+orders %>%
+  summarise(
+    total_orders = n(),
+    problematic_orders = sum(date_sequence_problem),
+    percentage_problematic =
+      mean(date_sequence_problem) * 100
+  )
+```
+
+
+Check whether the problems concern delivered orders
+```{r}
+orders %>%
+  group_by(order_status) %>%
+  summarise(
+    total_orders = n(),
+    delivery_before_approval =
+      sum(delivery_before_approval),
+    carrier_before_purchase =
+      sum(carrier_before_purchase),
+    any_date_problem =
+      sum(date_sequence_problem),
+    .groups = "drop"
+  )
+```
+Finding: 61 orders have delivery dates before approval	
+Decision: Flagged for investigation	
+Reason: The chronological sequence appears inconsistent
+
+Finding: Some orders may have carrier dates before purchase	
+Decision: Added a separate flag	
+Reason: To identify additional timestamp inconsistencies
+
+Finding: Missing timestamps
+Decision: Not automatically treated as errors	
+Reason: Missing dates may be explained by order status
 
 Examine the time period
 ```{r}

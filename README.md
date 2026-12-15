@@ -37,4 +37,4 @@ Hugo and Giulia
 - [x] Experience group, local order
 - [x] Seller-level variables
 - [x] Supply vs. demand by state
-- [ ] Export for Tableau, cross-check
+- [x] Export for Tableau, cross-check

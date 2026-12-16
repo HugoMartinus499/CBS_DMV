@@ -507,3 +507,150 @@ ggplot(lateness_reviews2, aes(x = lateness, y = share_low,
     plot.margin = margin(15, 20, 15, 15)
   )
 ```
+
+```{r}
+seller_revenue <- seller_orders_win %>%
+  group_by(seller_id) %>%
+  summarise(revenue = sum(revenue), orders = n(), .groups = "drop") %>%
+  arrange(desc(revenue)) %>%
+  mutate(rank = row_number(),
+         share_sellers = rank / n(),
+         cum_share_revenue = cumsum(revenue) / sum(revenue))
+
+seller_revenue %>% summarise(
+  sellers = n(),
+  sellers_for_80pct = min(rank[cum_share_revenue >= 0.8]),
+  top_1pct_share = sum(revenue[rank <= ceiling(0.01 * n())]) / sum(revenue),
+  share_under_10_orders = mean(orders < 10)
+)
+
+# Gini coefficient of seller revenue (0 = equal, 1 = one seller has everything)
+gini <- function(x) { x <- sort(x); n <- length(x); sum((2 * seq_len(n) - n - 1) * x) / (n * sum(x)) }
+gini(seller_revenue$revenue)
+
+ggplot(seller_revenue, aes(share_sellers, cum_share_revenue)) +
+  geom_line(color = "#2A9D8F", linewidth = 1.2) +
+  geom_abline(linetype = "dashed", color = "grey60") +
+  scale_x_continuous(labels = percent) + scale_y_continuous(labels = percent) +
+  labs(title = "Revenue concentration across sellers",
+       subtitle = "Jan 2017 – Aug 2018; dashed line = equal distribution",
+       x = "Share of sellers (largest first)", y = "Cumulative share of revenue") +
+  theme_minimal(base_size = 14) +
+  theme(plot.title = element_text(face = "bold", size = 18),
+        plot.subtitle = element_text(color = "grey40", margin = margin(b = 12)),
+        panel.grid.minor = element_blank())
+```
+
+B. LEARNING CURVE - do sellers get better with experience?
+Fixed group: sellers with at least 50 orders, so every band has the same sellers
+```{r}
+experienced <- seller_orders %>% count(seller_id) %>% filter(n >= 50) %>% pull(seller_id)
+
+learning <- seller_orders_del %>%
+  filter(seller_id %in% experienced) %>%
+  group_by(order_no_band) %>%
+  summarise(seller_orders = n(),
+            late_handover = mean(late_handover),
+            late_delivery = mean(late_delivery),
+            low_review    = mean(low_review, na.rm = TRUE),
+            .groups = "drop")
+learning
+
+learning %>%
+  pivot_longer(c(late_handover, late_delivery, low_review), names_to = "measure") %>%
+  ggplot(aes(order_no_band, value, color = measure, group = measure)) +
+  geom_line(linewidth = 1.2) + geom_point(size = 2.5) +
+  scale_color_manual(values = c(late_handover = "#2A9D8F", late_delivery = "#E76F51",
+                                low_review = "#264653"),
+                     labels = c("Late delivery", "Late handover", "1–2 star review"), name = NULL) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Do sellers improve with experience?",
+       subtitle = "Sellers with 50+ orders; x = the seller's own order number",
+       x = "Seller's order number", y = "Share of orders") +
+  theme_minimal(base_size = 14) +
+  theme(plot.title = element_text(face = "bold", size = 18),
+        plot.subtitle = element_text(color = "grey40", margin = margin(b = 12)),
+        panel.grid.minor = element_blank(), legend.position = "top")
+
+# Calendar check: later orders also happen later in time. Compare within the same months.
+learning_model <- glm(late_handover ~ log(seller_order_no) + factor(purchase_month),
+                      data = seller_orders_del %>% filter(seller_id %in% experienced),
+                      family = binomial)
+summary(learning_model)$coefficients["log(seller_order_no)", ]
+
+
+```
+
+C. EARLY WARNING - do problems in the first orders predict inactivity?
+Sellers who started before 2018 (so they had time to sell)
+"Inactive" = no sale from May 2018 onwards (test other cut-offs too)
+```{r}
+cutoff <- as.POSIXct("2018-05-01", tz = "UTC")
+
+seller_profile <- seller_orders %>%
+  filter(seller_first_sale < as.POSIXct("2018-01-01", tz = "UTC")) %>%
+  group_by(seller_id, seller_state) %>%
+  summarise(first_sale = min(seller_first_sale),
+            total_orders = n(),
+            inactive = max(seller_last_sale) < cutoff,
+            .groups = "drop")
+
+first10 <- seller_orders %>%
+  filter(seller_order_no <= 10, order_status == "delivered",
+         !is.na(order_delivered_carrier_date), !bad_carrier_date) %>%
+  group_by(seller_id) %>%
+  summarise(first10_orders        = n(),
+            first10_late_handover = mean(late_handover),
+            first10_late_delivery = mean(late_delivery, na.rm = TRUE),
+            first10_low_review    = mean(low_review, na.rm = TRUE),
+            .groups = "drop")
+
+early_warning <- seller_profile %>%
+  inner_join(first10, by = "seller_id") %>%
+  filter(first10_orders >= 5)
+
+early_warning %>%
+  group_by(inactive) %>%
+  summarise(sellers = n(),
+            late_handover_first10 = mean(first10_late_handover),
+            late_delivery_first10 = mean(first10_late_delivery, na.rm = TRUE),
+            low_review_first10    = mean(first10_low_review, na.rm = TRUE),
+            .groups = "drop")
+
+inactivity_model <- glm(inactive ~ first10_late_handover + first10_low_review + seller_state_grp,
+                        data = early_warning %>%
+                          mutate(seller_state_grp = fct_lump_n(seller_state, 5)),
+                        family = binomial)
+summary(inactivity_model)
+
+
+```
+
+# D. SUPPLY vs DEMAND - where are customers under-served by local sellers?
+```{r}
+demand <- seller_orders_win %>% distinct(order_id, customer_state) %>%
+  count(state = customer_state, name = "orders") %>% mutate(customer_share = orders / sum(orders))
+
+supply <- seller_orders_win %>% distinct(seller_id, seller_state) %>%
+  count(state = seller_state, name = "sellers") %>% mutate(seller_share = sellers / sum(sellers))
+
+delivery_by_state <- seller_orders_del %>%
+  filter(single_seller) %>%
+  group_by(state = customer_state) %>%
+  summarise(median_delivery_days = median(as.numeric(difftime(order_delivered_customer_date,
+                                                              order_purchase_timestamp, units = "days"))),
+            share_local_seller = mean(seller_state == customer_state),
+            median_freight = median(freight),
+            .groups = "drop")
+
+supply_demand <- demand %>%
+  left_join(supply, by = "state") %>%
+  left_join(delivery_by_state, by = "state") %>%
+  mutate(sellers = replace_na(sellers, 0), seller_share = replace_na(seller_share, 0),
+         supply_demand_ratio = seller_share / customer_share) %>%
+  arrange(desc(orders))
+print(supply_demand, n = Inf)
+
+cor(supply_demand$supply_demand_ratio, supply_demand$median_delivery_days,
+    method = "spearman", use = "complete.obs")
+```

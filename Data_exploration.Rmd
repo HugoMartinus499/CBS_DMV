@@ -9,6 +9,12 @@ output: html_document
 knitr::opts_chunk$set(echo = TRUE)
 ```
 
+
+```{r}
+# any packages needed but not installed can be entered below and code uncommented
+# install.packages(c("patchwork", "ggrepel", "sandwich"))
+```
+
 ```{r}
 library(ggplot2)
 library(tidyverse)
@@ -31,6 +37,10 @@ library(rstanarm)
 library(performance)
 library(forcats)
 library(scales)
+library(lubridate)
+library(patchwork)
+library(ggrepel)
+library(sandwich)
 ```
 ```{r}
 setwd(rstudioapi::selectDirectory())
@@ -677,6 +687,14 @@ count(seller_orders, lateness)
 ```
 
 Filtering seller_orders for time window
+
+```{r}
+to_datetime <- function(x) ymd_hms(x, tz = "UTC", quiet = TRUE)
+start_date <- to_datetime("2017-01-01 00:00:00")
+end_date   <- to_datetime("2018-09-01 00:00:00")
+may_cutoff <- to_datetime("2018-05-01 00:00:00")
+```
+
 ```{r}
 seller_orders_win <- seller_orders %>%
   filter(order_purchase_timestamp >= as.POSIXct("2017-01-01", tz = "UTC"),
@@ -691,157 +709,540 @@ seller_orders_del <- seller_orders_win %>%
 
 c(all = nrow(seller_orders), window = nrow(seller_orders_win), delivered = nrow(seller_orders_del))
 ```
-
-A. CONCENTRATION - how dependent is Olist on few sellers?
+Check the expected sample sizes from the report.
 ```{r}
-seller_revenue <- seller_orders_win %>%
+seller_base <- seller_orders_win %>%
   group_by(seller_id) %>%
-  summarise(revenue = sum(revenue), orders = n(), .groups = "drop") %>%
-  arrange(desc(revenue)) %>%
-  mutate(rank = row_number(),
-         share_sellers = rank / n(),
-         cum_share_revenue = cumsum(revenue) / sum(revenue))
+  summarise(orders = n(),
+            rev = sum(revenue),
+            first = min(seller_first_sale),
+            .groups = "drop")
 
-seller_revenue %>% summarise(
-  sellers = n(),
-  sellers_for_80pct = min(rank[cum_share_revenue >= 0.8]),
-  top_1pct_share = sum(revenue[rank <= ceiling(0.01 * n())]) / sum(revenue),
-  share_under_10_orders = mean(orders < 10)
+n_sellers_window <- nrow(seller_base)
+n_customer_orders <- n_distinct(seller_orders_win$order_id)
+
+expected <- c(full_history = 100010L, window = 99693L, delivered = 97365L,
+              active_sellers = 3068L, customer_orders = 98353L)
+actual <- c(full_history = nrow(seller_orders),
+            window = nrow(seller_orders_win),
+            delivered = nrow(seller_orders_del),
+            active_sellers = n_sellers_window,
+            customer_orders = n_customer_orders)
+print(rbind(expected, actual))
+if (any(actual != expected)) {
+  warning("Sample sizes differ from the report. Check the input data and definitions.")
+}
+
+# Shared colours and plot style.
+teal   <- "#087F86"
+orange <- "#D66C3A"
+navy   <- "#24496B"
+grey   <- "#85939A"
+
+fmt_n <- function(x) comma(x, accuracy = 1)
+pct <- function(x, accuracy = 1) percent(x, accuracy = accuracy)
+```
+```{r}
+report_theme <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(colour = "#48565D", size = 10),
+    plot.caption = element_text(hjust = 0, colour = "#48565D", size = 9),
+    axis.title = element_text(colour = "#313E46"),
+    axis.text = element_text(colour = "#34454E"),
+    panel.grid.minor = element_blank(),
+    legend.title = element_blank(),
+    legend.position = "top",
+    plot.background = element_rect(fill = "white", colour = NA)
+  )
+
+save_figure <- function(plot, filename, width = 9, height = 4.8) {
+  ggsave(file.path(out_dir, filename), plot = plot, width = width,
+         height = height, units = "in", dpi = 300, bg = "white")
+}
+```
+
+
+SELLER BASE
+Left panel: first recorded sale by quarter. Do not equate this with
+registration; the files do not contain a registration date.
+
+```{r}
+onboarding <- seller_base %>%
+  filter(first >= start_date, first < end_date) %>%
+  mutate(quarter_start = floor_date(first, "quarter")) %>%
+  count(quarter_start, name = "new_sellers") %>%
+  arrange(quarter_start) %>%
+  mutate(quarter_label = paste0(year(quarter_start), " Q", quarter(quarter_start)),
+         quarter_label = factor(quarter_label, levels = quarter_label))
+
+order_distribution <- seller_base %>%
+  mutate(order_band = cut(orders,
+                          breaks = c(0, 1, 9, 49, 99, Inf),
+                          labels = c("1", "2-9", "10-49", "50-99", "100+"))) %>%
+  count(order_band, name = "sellers") %>%
+  mutate(share = sellers / sum(sellers))
+
+p_onboarding <- ggplot(onboarding, aes(quarter_label, new_sellers)) +
+  geom_col(fill = teal, width = 0.74) +
+  geom_text(aes(label = fmt_n(new_sellers)), vjust = -0.5, size = 3.5) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.17))) +
+  labs(title = "First recorded sale", x = NULL, y = "New sellers") +
+  report_theme +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid.major.x = element_blank())
+
+p_orders <- ggplot(order_distribution, aes(order_band, share)) +
+  geom_col(fill = navy, width = 0.74) +
+  geom_text(aes(label = pct(share)), vjust = -0.5, size = 3.5) +
+  scale_y_continuous(labels = label_percent(),
+                     expand = expansion(mult = c(0, 0.18))) +
+  labs(title = "Orders per seller", x = "Seller-orders", y = "Share of sellers") +
+  report_theme +
+  theme(panel.grid.major.x = element_blank())
+
+fig_5_1 <- (p_onboarding | p_orders) +
+  plot_layout(widths = c(1.15, 1)) +
+  plot_annotation(
+    title = "Figure 5.1. Despite substantial onboarding, most sellers remained small",
+    subtitle = paste0("N = ", fmt_n(n_sellers_window), " active sellers; ",
+                      fmt_n(sum(onboarding$new_sellers)), " first sales in window."),
+    caption = "2018 Q3 includes July-August only. Most sellers handled fewer than 10 orders.",
+    theme = theme(plot.title = element_text(face = "bold", size = 15))
+  )
+
+print(fig_5_1)
+#save_figure(fig_5_1, "Figure_5_1_Seller_base.png", height = 4.5)
+
+seller_summary <- seller_base %>%
+  summarise(active_sellers = n(),
+            seller_orders = sum(orders),
+            mean_orders = mean(orders),
+            median_orders = median(orders),
+            q1_orders = quantile(orders, 0.25),
+            q3_orders = quantile(orders, 0.75),
+            sellers_under_10 = sum(orders < 10),
+            share_under_10 = mean(orders < 10),
+            sellers_with_1 = sum(orders == 1))
+print(seller_summary)
+print(onboarding)
+print(order_distribution)
+```
+
+
+CONCENTRATION
+Standard Lorenz curve ranks sellers from LOWEST to highest revenue.
+Add the origin explicitly.
+```{r}
+x <- sort(seller_base$rev)
+n <- length(x)
+k <- ceiling(0.01 * n)
+gini <- sum((2 * seq_len(n) - n - 1) * x) / (n * sum(x))
+top_1pct_share <- sum(tail(x, k)) / sum(x)
+top_10pct_share <- sum(tail(x, ceiling(0.10 * n))) / sum(x)
+sellers_for_80pct <- which(cumsum(sort(x, decreasing = TRUE)) / sum(x) >= 0.80)[1]
+
+lorenz <- tibble(
+  seller_share = (0:n) / n,
+  revenue_share = c(0, cumsum(x) / sum(x))
 )
 
-# Gini coefficient of seller revenue (0 = equal, 1 = one seller has everything)
-gini <- function(x) { x <- sort(x); n <- length(x); sum((2 * seq_len(n) - n - 1) * x) / (n * sum(x)) }
-gini(seller_revenue$revenue)
+# The marker shows the lower 99% cumulative revenue share; its
+# complement is the revenue share of the highest-revenue 1%.
+marker <- lorenz[n - k + 1L, ]
 
-ggplot(seller_revenue, aes(share_sellers, cum_share_revenue)) +
-  geom_line(color = "#2A9D8F", linewidth = 1.2) +
-  geom_abline(linetype = "dashed", color = "grey60") +
-  scale_x_continuous(labels = percent) + scale_y_continuous(labels = percent) +
-  labs(title = "Revenue concentration across sellers",
-       subtitle = "Jan 2017 – Aug 2018; dashed line = equal distribution",
-       x = "Share of sellers (largest first)", y = "Cumulative share of revenue") +
-  theme_minimal(base_size = 14) +
-  theme(plot.title = element_text(face = "bold", size = 18),
-        plot.subtitle = element_text(color = "grey40", margin = margin(b = 12)),
-        panel.grid.minor = element_blank())
+fig_5_2 <- ggplot(lorenz, aes(seller_share, revenue_share)) +
+  geom_ribbon(aes(ymin = revenue_share, ymax = seller_share),
+              fill = teal, alpha = 0.10) +
+  geom_line(data = tibble(seller_share = c(0, 1), revenue_share = c(0, 1)),
+            aes(colour = "Equal revenue"), linetype = "dashed", linewidth = 0.85) +
+  geom_line(aes(colour = "Observed Lorenz curve"), linewidth = 1.3) +
+  geom_point(data = marker, colour = orange, size = 3.2) +
+  annotate("segment", x = 0.67, y = 0.42,
+           xend = marker$seller_share, yend = marker$revenue_share,
+           colour = orange, linewidth = 0.55) +
+  annotate("text", x = 0.43, y = 0.38, hjust = 0, colour = orange,
+           label = paste0("Top 1%: ", pct(top_1pct_share, 0.1), " of revenue"),
+           size = 3.7) +
+  scale_colour_manual(values = c("Equal revenue" = grey,
+                                  "Observed Lorenz curve" = teal)) +
+  scale_x_continuous(labels = label_percent(), breaks = seq(0, 1, 0.2),
+                     limits = c(0, 1), expand = expansion(mult = 0)) +
+  scale_y_continuous(labels = label_percent(), breaks = seq(0, 1, 0.2),
+                     limits = c(0, 1), expand = expansion(mult = 0)) +
+  labs(title = "Figure 5.2. A small minority accounts for most item revenue",
+       subtitle = paste0("N = ", fmt_n(n), " active sellers; Gini = ",
+                         round(gini, 3)),
+       x = "Cumulative share of sellers (lowest revenue first)",
+       y = "Cumulative share of item revenue",
+       caption = "The large gap from the equality line indicates pronounced concentration.") +
+  report_theme
 
+print(fig_5_2)
+# save_figure(fig_5_2, "Figure_5_2_Lorenz_curve.png", width = 8.5, height = 5.6)
+print(tibble(sellers = n, total_item_value = sum(x), gini = gini,
+             top_1pct_sellers = k, top_1pct_share = top_1pct_share,
+             top_10pct_share = top_10pct_share,
+             sellers_for_80pct = sellers_for_80pct))
 ```
 
-B. LEARNING CURVE - do sellers get better with experience?
-Fixed group: sellers with at least 50 orders, so every band has the same sellers
-```{r}
-experienced <- seller_orders %>% count(seller_id) %>% filter(n >= 50) %>% pull(seller_id)
+LEARNING CURVE:
+Use sellers with >=50 orders across full history, then restrict orders
+to delivered orders with valid carrier dates within the study window.
 
-learning <- seller_orders_del %>%
-  filter(seller_id %in% experienced) %>%
+```{r}
+experienced <- seller_orders %>%
+  count(seller_id) %>%
+  filter(n >= 50L) %>%
+  select(seller_id)
+
+learning_orders <- seller_orders_del %>%
+  semi_join(experienced, by = "seller_id")
+
+learning <- learning_orders %>%
   group_by(order_no_band) %>%
-  summarise(seller_orders = n(),
-            late_handover = mean(late_handover),
-            late_delivery = mean(late_delivery),
-            low_review    = mean(low_review, na.rm = TRUE),
+  summarise(n = n(),
+            sellers = n_distinct(seller_id),
+            late_handover = mean(late_handover, na.rm = TRUE),
+            late_delivery = mean(late_delivery, na.rm = TRUE),
+            low_review = mean(low_review, na.rm = TRUE),
+            n_review = sum(!is.na(low_review)),
             .groups = "drop")
-learning
 
-learning %>%
-  pivot_longer(c(late_handover, late_delivery, low_review), names_to = "measure") %>%
-  ggplot(aes(order_no_band, value, color = measure, group = measure)) +
-  geom_line(linewidth = 1.2) + geom_point(size = 2.5) +
-  scale_color_manual(values = c(late_handover = "#2A9D8F", late_delivery = "#E76F51",
-                                low_review = "#264653"),
-                     labels = c("Late delivery", "Late handover", "1–2 star review"), name = NULL) +
-  scale_y_continuous(labels = percent) +
-  labs(title = "Do sellers improve with experience?",
-       subtitle = "Sellers with 50+ orders; x = the seller's own order number",
-       x = "Seller's order number", y = "Share of orders") +
-  theme_minimal(base_size = 14) +
-  theme(plot.title = element_text(face = "bold", size = 18),
-        plot.subtitle = element_text(color = "grey40", margin = margin(b = 12)),
-        panel.grid.minor = element_blank(), legend.position = "top")
+measure_labels <- c("Late handover", "Late delivery", "1-2 star review")
+measure_cols <- setNames(c(teal, orange, navy), measure_labels)
 
-# Calendar check: later orders also happen later in time. Compare within the same months.
-learning_model <- glm(late_handover ~ log(seller_order_no) + factor(purchase_month),
-                      data = seller_orders_del %>% filter(seller_id %in% experienced),
-                      family = binomial)
-summary(learning_model)$coefficients["log(seller_order_no)", ]
+learning_long <- learning %>%
+  pivot_longer(c(late_handover, late_delivery, low_review),
+               names_to = "measure", values_to = "rate") %>%
+  mutate(measure = factor(measure,
+                          levels = c("late_handover", "late_delivery", "low_review"),
+                          labels = measure_labels))
 
+fig_5_3 <- ggplot(learning_long, aes(order_no_band, rate,
+                                    colour = measure, group = measure)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 2.8) +
+  scale_colour_manual(values = measure_cols) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.1),
+                     limits = c(0, NA), expand = expansion(mult = c(0, 0.14))) +
+  labs(title = "Figure 5.3. Handover rates are broadly stable with experience",
+       subtitle = paste0("N = ", fmt_n(n_distinct(learning_orders$seller_id)),
+                         " sellers; ", fmt_n(nrow(learning_orders)),
+                         " delivered seller-orders; ", fmt_n(sum(learning$n_review)),
+                         " attributable reviews."),
+       x = "Seller order number", y = "Share of eligible orders",
+       caption = "Late delivery increases across the bands; handover and low reviews show limited improvement.") +
+  report_theme +
+  theme(panel.grid.major.x = element_blank())
 
+print(fig_5_3)
+# save_figure(fig_5_3, "Figure_5_3_Learning_curve.png")
+print(learning)
+
+# Supporting regression: purchase-month fixed effects.
+learning_model_data <- learning_orders %>%
+  filter(!is.na(late_handover))
+learning_model <- glm(late_handover ~ log(seller_order_no) +
+                        factor(purchase_month),
+                      data = learning_model_data, family = binomial())
+term <- "log(seller_order_no)"
+print(summary(learning_model)$coefficients[term, ])
+
+# Cluster by seller to account for repeated observations.
+vc <- sandwich::vcovCL(learning_model,
+                       cluster = learning_model_data$seller_id,
+                       type = "HC1", cadjust = TRUE)
+b <- unname(coef(learning_model)[term])
+cluster_se <- sqrt(vc[term, term])
+print(tibble(
+  beta = b, clustered_se = cluster_se,
+  clustered_p = 2 * pnorm(-abs(b / cluster_se)),
+  odds_ratio_doubling = exp(b * log(2)),
+  lower_95 = exp((b - 1.96 * cluster_se) * log(2)),
+  upper_95 = exp((b + 1.96 * cluster_se) * log(2))
+))
 ```
 
+EARLY WARNING:
+First 10 orders in full history. Keep delivered orders with a carrier
+timestamp not preceding purchase. At least five qualifying orders
+are required, so sellers with very few orders are not represented.
 
-C. EARLY WARNING - do problems in the first orders predict inactivity?
-Sellers who started before 2018 (so they had time to sell)
-"Inactive" = no sale from May 2018 onwards (test other cut-offs too)
 ```{r}
-cutoff <- as.POSIXct("2018-05-01", tz = "UTC")
+first10_orders <- seller_orders %>%
+  filter(seller_order_no <= 10,
+         order_status == "delivered",
+         !is.na(order_delivered_carrier_date),
+         !bad_carrier_date)
+
+first10 <- first10_orders %>%
+  group_by(seller_id) %>%
+  summarise(first10_orders = n(),
+            handover = mean(late_handover, na.rm = TRUE),
+            delivery = mean(late_delivery, na.rm = TRUE),
+            review = mean(low_review, na.rm = TRUE),
+            n_reviews = sum(!is.na(low_review)),
+            last_early = max(order_purchase_timestamp),
+            .groups = "drop")
 
 seller_profile <- seller_orders %>%
-  filter(seller_first_sale < as.POSIXct("2018-01-01", tz = "UTC")) %>%
-  group_by(seller_id, seller_state) %>%
-  summarise(first_sale = min(seller_first_sale),
-            total_orders = n(),
-            inactive = max(seller_last_sale) < cutoff,
-            .groups = "drop")
-
-first10 <- seller_orders %>%
-  filter(seller_order_no <= 10, order_status == "delivered",
-         !is.na(order_delivered_carrier_date), !bad_carrier_date) %>%
+  filter(seller_first_sale < to_datetime("2018-01-01 00:00:00")) %>%
   group_by(seller_id) %>%
-  summarise(first10_orders        = n(),
-            first10_late_handover = mean(late_handover),
-            first10_late_delivery = mean(late_delivery, na.rm = TRUE),
-            first10_low_review    = mean(low_review, na.rm = TRUE),
-            .groups = "drop")
+  summarise(state = first(seller_state),
+            first_sale = min(seller_first_sale),
+            last_sale = max(seller_last_sale),
+            total_orders = n(), .groups = "drop")
 
 early_warning <- seller_profile %>%
   inner_join(first10, by = "seller_id") %>%
-  filter(first10_orders >= 5)
+  filter(first10_orders >= 5L) %>%
+  mutate(inactive = last_sale < may_cutoff)
 
-early_warning %>%
+early_summary <- early_warning %>%
   group_by(inactive) %>%
-  summarise(sellers = n(),
-            late_handover_first10 = mean(first10_late_handover),
-            late_delivery_first10 = mean(first10_late_delivery, na.rm = TRUE),
-            low_review_first10    = mean(first10_low_review, na.rm = TRUE),
+  summarise(n = n(),
+            handover = mean(handover, na.rm = TRUE),
+            delivery = mean(delivery, na.rm = TRUE),
+            review = mean(review, na.rm = TRUE), .groups = "drop") %>%
+  arrange(inactive) %>%
+  mutate(group = if_else(inactive, "Inactive", "Continued"),
+         group_label = paste0(group, " (n = ", fmt_n(n), ")"),
+         group_label = factor(group_label, levels = group_label))
+
+early_long <- early_summary %>%
+  pivot_longer(c(handover, delivery, review), names_to = "measure",
+               values_to = "rate") %>%
+  mutate(measure = factor(measure,
+                          levels = c("handover", "delivery", "review"),
+                          labels = measure_labels))
+
+dodge <- position_dodge(width = 0.75)
+fig_5_4 <- ggplot(early_long, aes(measure, rate, fill = group_label)) +
+  geom_col(width = 0.68, position = dodge) +
+  geom_text(aes(label = pct(rate, 0.1)), position = dodge,
+            vjust = -0.55, size = 3.6) +
+  scale_fill_manual(values = c(teal, orange)) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.1),
+                     expand = expansion(mult = c(0, 0.23))) +
+  labs(title = "Figure 5.4. Inactive sellers had a higher early handover lateness rate",
+       subtitle = paste0("N = ", fmt_n(nrow(early_warning)),
+                         " eligible sellers; inactivity cut-off: 1 May 2018."),
+       x = NULL, y = "Mean seller-level rate",
+       caption = "Averages are calculated across sellers, not pooled across orders.") +
+  report_theme +
+  theme(panel.grid.major.x = element_blank())
+
+print(fig_5_4)
+# save_figure(fig_5_4, "Figure_5_4_Early_warning.png")
+print(early_summary)
+
+# Supporting regression and alternative cut-offs (Table 5.1).
+top_states <- early_warning %>%
+  count(state, sort = TRUE) %>%
+  slice_head(n = 5) %>%
+  pull(state)
+early_warning <- early_warning %>%
+  mutate(state_grp = if_else(state %in% top_states, state, "Other"))
+
+fit_inactivity <- function(cutoff, restrict_early_purchases = FALSE) {
+  cutoff <- as.POSIXct(cutoff, tz = "UTC")
+  data <- early_warning %>% mutate(inactive = last_sale < cutoff)
+  if (restrict_early_purchases) {
+    data <- data %>% filter(last_early < cutoff)
+  }
+  fit <- glm(inactive ~ handover + review + factor(state_grp),
+             data = data, family = binomial())
+  cf <- summary(fit)$coefficients
+  # Effects per 10 percentage points, not per 1 percentage point.
+  effects <- tibble(
+    variable = c("handover", "review"),
+    beta = cf[c("handover", "review"), "Estimate"],
+    se = cf[c("handover", "review"), "Std. Error"],
+    p = cf[c("handover", "review"), "Pr(>|z|)"]
+  ) %>%
+    mutate(OR_10pp = exp(0.1 * beta),
+           lower_95 = exp(0.1 * (beta - 1.96 * se)),
+           upper_95 = exp(0.1 * (beta + 1.96 * se)))
+  list(data = data, model = fit, effects = effects)
+}
+
+may_model <- fit_inactivity("2018-05-01")
+print(may_model$effects)
+
+cutoffs <- c("2018-03-01", "2018-04-01", "2018-05-01", "2018-06-01")
+cutoff_table <- bind_rows(lapply(cutoffs, function(cutoff) {
+  fit <- fit_inactivity(cutoff)
+  tibble(cutoff = cutoff,
+         n = nrow(fit$data),
+         inactive = sum(fit$data$inactive),
+         inactive_share = mean(fit$data$inactive),
+         handover_OR = fit$effects$OR_10pp[1],
+         review_OR = fit$effects$OR_10pp[2],
+         handover_p = fit$effects$p[1],
+         review_p = fit$effects$p[2])
+}))
+print(cutoff_table)
+print(fit_inactivity("2018-05-01", restrict_early_purchases = TRUE)$effects)
+
+# Exploratory 20% handover-only monitoring rule from the report.
+# Require qualifying handover AND delivery timestamps to precede May.
+# This is a retrospective check, NOT prospective validation.
+pre_cutoff_availability <- first10_orders %>%
+  group_by(seller_id) %>%
+  summarise(known_before_may = all(!is.na(order_delivered_carrier_date) &
+                                   order_delivered_carrier_date < may_cutoff &
+                                   !is.na(order_delivered_customer_date) &
+                                   order_delivered_customer_date < may_cutoff),
             .groups = "drop")
-
-inactivity_model <- glm(inactive ~ first10_late_handover + first10_low_review + seller_state_grp,
-                        data = early_warning %>%
-                          mutate(seller_state_grp = fct_lump_n(seller_state, 5)),
-                        family = binomial)
-summary(inactivity_model)
-
-
+monitoring_rule <- early_warning %>%
+  inner_join(pre_cutoff_availability, by = "seller_id") %>%
+  filter(last_early < may_cutoff, known_before_may) %>%
+  mutate(flagged = handover >= 0.20) %>%
+  group_by(flagged) %>%
+  summarise(sellers = n(), inactive_sellers = sum(inactive),
+            inactivity_rate = mean(inactive), .groups = "drop")
+print(monitoring_rule)
 ```
 
+GEOGRAPHY:
+Demand is distinct orders; supply is distinct sellers.
 
-# D. SUPPLY vs DEMAND - where are customers under-served by local sellers?
 ```{r}
-demand <- seller_orders_win %>% distinct(order_id, customer_state) %>%
-  count(state = customer_state, name = "orders") %>% mutate(customer_share = orders / sum(orders))
+demand <- seller_orders_win %>%
+  distinct(order_id, customer_state) %>%
+  count(state = customer_state, name = "orders") %>%
+  mutate(customer_share = orders / sum(orders))
 
-supply <- seller_orders_win %>% distinct(seller_id, seller_state) %>%
-  count(state = seller_state, name = "sellers") %>% mutate(seller_share = sellers / sum(sellers))
+supply <- seller_orders_win %>%
+  distinct(seller_id, seller_state) %>%
+  count(state = seller_state, name = "sellers") %>%
+  mutate(seller_share = sellers / sum(sellers))
 
-delivery_by_state <- seller_orders_del %>%
+geo_orders <- seller_orders_del %>%
   filter(single_seller) %>%
+  mutate(
+    time_to_delivery_days = as.numeric(
+      difftime(
+        order_delivered_customer_date,
+        order_purchase_timestamp,
+        units = "days"
+      )
+    )
+  )
+
+delivery_by_state <- geo_orders %>%
   group_by(state = customer_state) %>%
-  summarise(median_delivery_days = median(as.numeric(difftime(order_delivered_customer_date,
-                                                              order_purchase_timestamp, units = "days"))),
-            share_local_seller = mean(seller_state == customer_state),
-            median_freight = median(freight),
-            .groups = "drop")
+  summarise(
+    median_delivery_days = median(time_to_delivery_days, na.rm = TRUE),
+    share_local_seller = mean(seller_state == customer_state),
+    median_freight = median(freight, na.rm = TRUE),
+    delivered_orders = n(),
+    .groups = "drop"
+  )
 
 supply_demand <- demand %>%
   left_join(supply, by = "state") %>%
   left_join(delivery_by_state, by = "state") %>%
-  mutate(sellers = replace_na(sellers, 0), seller_share = replace_na(seller_share, 0),
+  mutate(sellers = replace_na(sellers, 0L),
+         seller_share = replace_na(seller_share, 0),
          supply_demand_ratio = seller_share / customer_share) %>%
   arrange(desc(orders))
-print(supply_demand, n = Inf)
 
-cor(supply_demand$supply_demand_ratio, supply_demand$median_delivery_days,
-    method = "spearman", use = "complete.obs")
+geo_top10 <- supply_demand %>%
+  slice_head(n = 10) %>%
+  mutate(state = factor(state, levels = rev(state))) %>%
+  pivot_longer(c(customer_share, seller_share),
+               names_to = "type", values_to = "share") %>%
+  mutate(type = factor(type, levels = c("customer_share", "seller_share"),
+                       labels = c("Customer orders", "Sellers")))
+
+p_supply <- ggplot(geo_top10, aes(state, share, fill = type)) +
+  geom_col(position = position_dodge(width = 0.78), width = 0.72) +
+  coord_flip() +
+  scale_fill_manual(values = c("Customer orders" = orange, "Sellers" = teal)) +
+  scale_y_continuous(labels = label_percent()) +
+  labs(title = "10 largest demand states", x = NULL, y = "Share") +
+  report_theme +
+  theme(panel.grid.major.y = element_blank())
+
+selected_states <- c("SP", "RJ", "MG", "BA", "PE", "CE", "PA", "AM", "PR", "SC")
+rho <- cor(supply_demand$supply_demand_ratio,
+           supply_demand$median_delivery_days,
+           method = "spearman", use = "complete.obs")
+
+p_delivery <- ggplot(supply_demand,
+                     aes(supply_demand_ratio, median_delivery_days)) +
+  geom_vline(xintercept = 1, colour = grey, linetype = "dashed") +
+  geom_point(colour = teal, size = 2.8, alpha = 0.85) +
+  geom_text_repel(data = filter(supply_demand, state %in% selected_states),
+                   aes(label = state), size = 3, seed = 42,
+                   min.segment.length = 0, max.overlaps = Inf,
+                   box.padding = 0.35, point.padding = 0.20) +
+  labs(title = "All customer states",
+       x = "Seller share / customer share", y = "Median delivery (days)") +
+  report_theme
+
+fig_5_5 <- (p_supply | p_delivery) +
+  plot_layout(widths = c(1, 1.05)) +
+  plot_annotation(
+    title = "Figure 5.5. Lower relative seller supply is associated with longer delivery",
+    subtitle = paste0("N = ", fmt_n(n_sellers_window), " sellers; ",
+                      fmt_n(n_customer_orders), " distinct customer orders; ",
+                      fmt_n(nrow(geo_orders)), " delivered single-seller orders."),
+    caption = paste0("Across ", nrow(supply_demand), " states, Spearman rho = ",
+                     round(rho, 3), ". Dashed line denotes equal supply and demand shares."),
+    theme = theme(plot.title = element_text(face = "bold", size = 15))
+  )
+
+print(fig_5_5)
+# save_figure(fig_5_5, "Figure_5_5_Geography.png", width = 10.5, height = 5.5)
+print(supply_demand, n = Inf)
+print(cor.test(supply_demand$supply_demand_ratio,
+               supply_demand$median_delivery_days,
+               method = "spearman", exact = FALSE))
 ```
+
+SEGMENTS:
+Classify sellers with >=5 qualifying orders and at least one
+attributable review. Thresholds are proposed managerial rules.
+```{r}
+segments <- seller_base %>%
+  inner_join(first10, by = "seller_id") %>%
+  filter(first10_orders >= 5, !is.na(handover), !is.na(review)) %>%
+  mutate(size = if_else(orders >= 50, "Large", "Small"),
+         performance = if_else(handover >= 0.20 | review >= 0.20,
+                               "Flagged", "Not flagged"),
+         segment = factor(paste(size, performance, sep = ", "),
+                          levels = c("Small, Not flagged", "Small, Flagged",
+                                     "Large, Not flagged", "Large, Flagged")))
+
+segment_table <- segments %>%
+  group_by(segment) %>%
+  summarise(sellers = n(),
+            seller_orders = sum(orders),
+            item_value_BRL = sum(rev), .groups = "drop") %>%
+  mutate(share_classified_sellers = sellers / sum(sellers),
+         item_value_BRL_m = item_value_BRL / 1e6)
+print(segment_table)
+
+# Optional extra chart for Section 4.6 (not in the original report).
+fig_segments_optional <- ggplot(segment_table, aes(segment, sellers, fill = segment)) +
+  geom_col(width = 0.7, show.legend = FALSE) +
+  geom_text(aes(label = paste0(fmt_n(sellers), " (",
+                               pct(share_classified_sellers, 0.1), ")")),
+            vjust = -0.5, size = 3.8) +
+  scale_fill_manual(values = c(teal, orange, navy, "#9D4B28")) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.16))) +
+  labs(title = "Seller segments by size and early performance",
+       subtitle = paste0("N = ", fmt_n(nrow(segments)), " classified sellers"),
+       x = NULL, y = "Number of sellers") +
+  report_theme +
+  theme(panel.grid.major.x = element_blank())
+print(fig_segments_optional)
+# save_figure(fig_segments_optional, "Optional_Seller_segments.png")
+```
+
 
 Write .csv files
 ```{r}
